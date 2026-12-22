@@ -1,0 +1,228 @@
+#!/bin/bash
+# freeram - get idle memory back on macOS. No sudo.
+#
+#   freeram             reclaim idle memory; closes and deletes nothing
+#   freeram --apps      also show open apps by memory use and ask which ones to quit
+#   freeram --helpers   also force quit Apple background helpers (widgets, Siri, photo scanning)
+#   freeram --caches    also delete a fixed list of rebuildable developer and app caches
+#   freeram --all       all of the above
+#   freeram --dry-run   show what would happen, change nothing (combine with any option)
+#   freeram --version   print the version
+
+VERSION=0.2.0
+usage() { sed -n '4,11p' "$0" | sed 's/^# \{0,3\}//'; }
+
+DRY=0; APPS=0; HELPERS=0; CACHES=0
+for a in "$@"; do case "$a" in
+  --apps) APPS=1 ;; --helpers) HELPERS=1 ;; --caches) CACHES=1 ;;
+  --all) APPS=1; HELPERS=1; CACHES=1 ;; --dry-run) DRY=1 ;;
+  --version) echo "freeram $VERSION"; exit 0 ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "freeram: unknown option $a" >&2; usage >&2; exit 2 ;;
+esac; done
+
+[ "$(uname)" = Darwin ] || { echo "freeram: macOS only" >&2; exit 1; }
+case "${HOME:-}" in /?*) ;; *) echo "freeram: HOME is not set" >&2; exit 1 ;; esac
+
+C="$HOME/Library/Caches"
+
+say() { echo "  $*"; }
+gb() { awk -v m="$1" 'BEGIN{printf "%.1f GB", m/1024}'; }
+disk_free() { df -m "$HOME" | awk 'NR==2{print $4}'; }
+
+# Prints "used available" in MiB, close to how Activity Monitor counts:
+# available = free + cached files, used = physical memory - available.
+mem() {
+  vm_stat | awk -v T="$(sysctl -n hw.memsize)" '
+    /page size of/ { for (i = 1; i < NF; i++) if ($i == "of") p = $(i+1) / 1048576 }
+    { v = $NF; sub(/\.$/, "", v) }
+    /^Pages free:/ { f = v }  /^Pages purgeable:/ { g = v }  /^File-backed pages:/ { b = v }
+    END { x = (f + b + g) * p; printf "%d %d\n", T / 1048576 - x, x }'
+}
+
+running() { [ "$(osascript -e "application id \"$1\" is running" 2>/dev/null)" = true ]; }
+
+# Asks an app to quit the normal way, so it can still show a save dialog. Never forces.
+quit_app() { # bundle-id name
+  running "$1" || return 0
+  if [ $DRY = 1 ]; then say "would quit $2"; return 0; fi
+  osascript -e 'with timeout of 15 seconds' -e "tell application id \"$1\" to quit" -e 'end timeout' >/dev/null 2>&1
+  # Big apps such as Docker can need well over 10 seconds to shut down.
+  local start=$SECONDS
+  while [ $((SECONDS - start)) -lt 30 ]; do running "$1" || { say "quit $2"; return 0; }; sleep 1; done
+  say "$2 has not closed yet (it may still be shutting down, or asking you something)"
+}
+
+# Deletes one cache folder. Skips symlinks, so it never follows one out of the cache.
+wipe() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  local size; size=$(du -sh "$1" 2>/dev/null | cut -f1 | tr -d ' ')
+  if [ $DRY = 1 ]; then say "would delete $size  $1"; return 0; fi
+  chmod -R u+w "$1" 2>/dev/null
+  if rm -rf "$1" 2>/dev/null; then say "deleted $size  $1"; else say "could not fully delete $1"; fi
+}
+
+# Lists open apps using 100 MB or more, biggest first, as: MB <tab> bundle id <tab> name.
+# Covers normal apps, plus menu bar apps from an Applications folder. Leaves out Finder and
+# the app this script is running from (your terminal).
+list_apps() {
+  local p=$$ parents=" $$ "
+  while p=$(ps -o ppid= -p "$p" | tr -d ' ') && [ "${p:-0}" -gt 1 ]; do parents="$parents$p "; done
+  { top -l 1 -stats pid,mem | sed 's/^/T /'; ps -axo pid=,comm= | sed 's/^ */P /'; lsappinfo list | sed 's/^/L /'; } |
+    awk -v parents="$parents" -v home="$HOME" '
+      # One app can register several parts (Docker has three). Group them by the outermost .app.
+      function finish(   root, inside) {
+        if (id ~ /^[A-Za-z0-9._-]+$/ && match(path, /\.app(\/|$)/) && pid) {
+          root = substr(path, 1, RSTART + 3)
+          pids[root] = pids[root] " " pid " " group
+          inside = index(root, "/Applications/") == 1 || index(root, home "/Applications/") == 1
+          if (type == "Foreground" || (type == "UIElement" && path == root && inside)) show[root] = 1
+          if (path == root || !(root in ids)) { ids[root] = id; names[root] = name }
+        }
+        id = path = pid = type = group = name = ""
+      }
+      function report(   root, a, n, i, k, sum, mine, seen) {
+        for (root in show) {
+          split("", seen); sum = mine = 0
+          n = split(pids[root], a, " ")
+          for (i = 1; i <= n; i++) if (!(a[i] in seen)) seen[a[i]] = 1
+          for (k in comm) if (index(comm[k], root "/") == 1) seen[k] = 1
+          for (k in seen) { sum += mem[k]; if (index(parents, " " k " ")) mine = 1 }
+          if (!mine && sum >= 100 && ids[root] != "com.apple.finder") printf "%d\t%s\t%s\n", sum, ids[root], names[root]
+        }
+      }
+      $1 == "T" && $2 ~ /^[0-9]+\*?$/ {
+        m = $3; sub(/[+-]$/, "", m); u = substr(m, length(m)); v = m + 0
+        if (u == "G") v *= 1024; else if (u == "K") v /= 1024; else if (u == "B") v /= 1048576
+        mem[$2 + 0] = v; next }
+      $1 == "P" { k = $2; sub(/^P +[0-9]+ +/, ""); comm[k] = $0; next }
+      $1 != "L" { next }
+      { sub(/^L /, "") }
+      /^ *[0-9]+\) "/ { finish(); name = $0; sub(/^ *[0-9]+\) "/, "", name); sub(/" ASN:.*/, "", name); gsub(/[^[:print:]]/, "", name) }
+      /^ *bundleID="/ { id = $0; sub(/^ *bundleID="/, "", id); sub(/"$/, "", id) }
+      /^ *bundle path="/ { path = $0; sub(/^ *bundle path="/, "", path); sub(/"$/, "", path) }
+      /^ *pid = [0-9]+/ { pid = $3; if (match($0, /type="[A-Za-z]+"/)) type = substr($0, RSTART + 6, RLENGTH - 7) }
+      /^ *coalition: .*\{/ { group = $0; sub(/.*\{/, "", group); sub(/\}.*/, "", group) }
+      END { finish(); report() }' | sort -rn
+}
+
+close_apps() {
+  echo "Open apps"
+  local apps line mb id name ok IFS=$'\n'
+  apps=$(list_apps)
+  if [ -z "$apps" ]; then say "none using 100 MB or more"; return; fi
+  for line in $apps; do
+    mb=${line%%$'\t'*}; line=${line#*$'\t'}; id=${line%%$'\t'*}; name=${line#*$'\t'}
+    if [ $DRY = 1 ]; then say "would ask about $name ($(gb "$mb"))"; continue; fi
+    if [ ! -t 1 ]; then say "$name ($(gb "$mb")) left open: needs a terminal to ask you"; continue; fi
+    ok=n
+    read -r -p "  Quit $name? It uses about $(gb "$mb"). [y/N, q to stop asking] " ok </dev/tty
+    case "$ok" in y|Y) quit_app "$id" "$name" ;; q|Q) return ;; esac
+  done
+}
+
+# Exact process names. Only copies owned by you and living in Apple's system folders match.
+HELPER_NAMES='Siri AI|assistantd|siriinferenced|siriactionsd|siriknowledged|generativeexperiencesd|IntelligencePlatformComputeService|knowledgeconstructiond|knowledge-agent|suggestd|duetexpertd|mediaanalysisd|mediaanalysisd-access|photoanalysisd|spotlightknowledged.updater|chronod|WidgetRenderer_Activities|WeatherWidget|StocksWidget|NewsTag|NewsToday2|FindMyWidgetPeople|HomeWidget|HomeEnergyWidgetsExtension|PodcastsWidget|CalendarWidgetExtension|TextThumbnailExtension|gamed|financed|homed|homeenergyd|amsengagementd|parsecd|newsd|tipsd|AppleSpell|nsattributedstringagent|com.apple.quicklook.ThumbnailsAgent'
+
+find_helpers() { # prints pid|name
+  ps -U "$(id -u)" -xo pid=,comm= | awk -v L="$HELPER_NAMES" '
+    BEGIN { n = split(L, x, "|"); for (i = 1; i <= n; i++) want[x[i]] = 1 }
+    { pid = $1; sub(/^ *[0-9]+ +/, ""); if ($0 !~ /^\/(System|usr\/libexec)\//) next
+      name = $0; sub(/.*\//, "", name); if (name in want) print pid "|" name }'
+}
+
+quit_helpers() {
+  echo "Background helpers"
+  local before count left
+  before=$(find_helpers); count=$(printf '%s' "$before" | grep -c .)
+  if [ "$count" = 0 ]; then say "none running"; return; fi
+  if [ $DRY = 1 ]; then
+    say "would force quit $count:"
+    printf '%s\n' "$before" | cut -d'|' -f2 | sort -u | paste -sd, - | sed 's/,/, /g' | fold -s -w 80 | sed 's/^/    /'
+    return
+  fi
+  printf '%s\n' "$before" | cut -d'|' -f1 | xargs kill 2>/dev/null
+  sleep 2
+  # Force only those still alive with the same pid and name.
+  left=$(find_helpers | grep -Fx "$before" | cut -d'|' -f1)
+  [ -n "$left" ] && printf '%s\n' "$left" | xargs kill -9 2>/dev/null
+  sleep 1
+  say "force quit $count; macOS has already restarted $(find_helpers | grep -c .)"
+}
+
+clear_caches() {
+  echo "Caches (frees disk space, not memory)"
+  local d
+  for d in electron node-gyp pnpm com.apple.python vscode-cpptools Jedi ms-playwright-go go-build pip; do wipe "$C/$d"; done
+  pgrep -fq '[_]npx/|^npm exec|^npx ' || wipe "$HOME/.npm/_npx"
+  pgrep -xiq 'steam_osx|steam' || wipe "$C/Steam/config/htmlcache"
+  pgrep -xiq firefox || wipe "$C/Firefox/Profiles"
+  if command -v brew >/dev/null; then
+    if [ $DRY = 1 ]; then say "would clear Homebrew downloads and old package versions"
+    elif HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1 brew cleanup --prune=all >/dev/null 2>&1; then
+      say "cleared Homebrew downloads and old package versions"
+    else say "could not fully clean Homebrew"; fi
+  fi
+  if command -v uv >/dev/null; then
+    if pgrep -xq uv; then say "uv is in use, its cache left alone"
+    elif [ $DRY = 1 ]; then say "would prune the uv cache"
+    elif UV_LOCK_TIMEOUT=5 uv cache prune >/dev/null 2>&1; then say "pruned the uv cache"
+    else say "could not prune the uv cache"; fi
+  fi
+}
+
+find_python() { # /usr/bin/python3 only opens an install dialog unless Apple's developer tools are present
+  local p; p=$(command -v python3) || return 1
+  if [ "$p" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then return 1; fi
+  echo "$p"
+}
+
+reclaim() {
+  echo "Idle memory"
+  local py
+  if ! py=$(find_python); then say "skipped: python3 not found (install it with: xcode-select --install)"; return; fi
+  if [ $DRY = 1 ]; then say "would briefly ask for a lot of memory so macOS lets go of idle memory, then release it"; return; fi
+  "$py" -I - <<'PYEOF' || say "could not reclaim idle memory"
+# Allocate until the first sign of strain, then release everything.
+import mmap, os, re, subprocess, time
+PAGE, GB, STEP = os.sysconf('SC_PAGE_SIZE'), 2**30, 256 * 2**20
+run = lambda *a: subprocess.run(a, capture_output=True, text=True).stdout
+def available():
+    t = run('/usr/bin/vm_stat')
+    pages = lambda k: int(re.search(re.escape(k) + r':\s+(\d+)', t).group(1))
+    return (pages('Pages free') + pages('File-backed pages') + pages('Pages purgeable')) * PAGE / GB
+def swap_mb():
+    return float(re.search(r'used = ([\d.]+)M', run('/usr/sbin/sysctl', '-n', 'vm.swapusage')).group(1))
+def calm():
+    return run('/usr/sbin/sysctl', '-n', 'kern.memorystatus_vm_pressure_level').strip() == '1'
+total = int(run('/usr/sbin/sysctl', '-n', 'hw.memsize')) / GB
+floor, cap = max(1.5, total / 8), total * 0.58
+if not calm():
+    print('  skipped: your Mac is already short on memory')
+else:
+    before, swap, start, seed, held = available(), swap_mb(), time.time(), os.urandom(STEP), []
+    while (len(held) * STEP < cap * GB and available() > floor and calm()
+           and swap_mb() - swap < 300 and time.time() - start < 20):
+        block = mmap.mmap(-1, STEP); block[:] = seed; held.append(block)
+    for block in held: block.close()
+    time.sleep(2)
+    print('  got back %.1f GB' % max(0, available() - before))
+PYEOF
+}
+
+# shellcheck disable=SC2046  # splitting the two numbers is the point
+read_mem() { set -- $(mem); USED=$1; AVAIL=$2; }
+
+read_mem; USED0=$USED; DISK0=$(disk_free)
+[ $DRY = 1 ] && echo "DRY RUN: nothing will change"
+echo "Before: $(gb "$USED") used, $(gb "$AVAIL") available"
+[ $APPS = 1 ] && close_apps
+[ $HELPERS = 1 ] && quit_helpers
+[ $CACHES = 1 ] && clear_caches
+reclaim
+[ $DRY = 1 ] && exit 0
+sleep 1; read_mem
+echo "After:  $(gb "$USED") used, $(gb "$AVAIL") available"
+echo "Memory freed: $(gb $((USED0 - USED)))"
+[ $CACHES = 1 ] && echo "Disk freed: $(gb $(($(disk_free) - DISK0)))"
+exit 0
